@@ -32,7 +32,7 @@ static int ret_errno(int r) { if (r < 0) { errno = -r; return -1; } return r; }
 // page (uapi). Panfrost expects both to address the same byte, so drmMap adds the plane's offset in the page.
 // Imported surfaces also remember (surface, plane): importing one again returns the same handle, as dma-buf imports do
 // on Linux, so Panfrost sees one BO and orders the jobs that write and read it (two Metal textures over one surface).
-typedef struct { int fd; uint32_t handle; uint64_t token; uint32_t in_page; uint32_t surface, plane; } BOInfo;
+typedef struct { int fd; uint32_t handle; uint64_t token; uint32_t in_page; uint32_t surface, plane; IOSurfaceRef surf; } BOInfo;
 static BOInfo g_bo[1024];
 static unsigned g_bo_count;
 static pthread_mutex_t g_bo_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -41,7 +41,7 @@ static BOInfo *bo_info(int fd, uint32_t handle, bool create)
 {
     for (unsigned i = 0; i < g_bo_count; i++) if (g_bo[i].fd == fd && g_bo[i].handle == handle) return &g_bo[i];
     if (!create || g_bo_count == 1024) return NULL;
-    g_bo[g_bo_count] = (BOInfo){ fd, handle, 0, 0, 0, 0 };
+    g_bo[g_bo_count] = (BOInfo){ fd, handle, 0, 0, 0, 0, NULL };
     return &g_bo[g_bo_count++];
 }
 
@@ -49,7 +49,10 @@ static void bo_forget(int fd, uint32_t handle)
 {
     pthread_mutex_lock(&g_bo_lock);
     BOInfo *b = bo_info(fd, handle, false);
-    if (b) *b = g_bo[--g_bo_count];
+    if (b) {
+        if (b->surf) CFRelease(b->surf);
+        *b = g_bo[--g_bo_count];
+    }
     pthread_mutex_unlock(&g_bo_lock);
 }
 
@@ -488,15 +491,53 @@ int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *handle)
         }
     pthread_mutex_unlock(&g_bo_lock);
     struct vgpu_import_iosurface im = { .surface_id = sf.surface, .plane = sf.plane };
+    IOSurfaceRef held_surf = NULL;
     flush_fd(fd);
     int r = vgpu_ioctl(fd, VGPU_SEL_IMPORT_IOSURFACE, &im);
+    if (r == -ENOTSUP) {
+        IOSurfaceRef s = IOSurfaceLookup(sf.surface);
+        if (s) {
+            void *base = IOSurfaceGetPlaneCount(s)
+                ? IOSurfaceGetBaseAddressOfPlane(s, sf.plane)
+                : IOSurfaceGetBaseAddress(s);
+            size_t total = IOSurfaceGetAllocSize(s);
+            struct vgpu_version vv = {0};
+            size_t pg = (vgpu_ioctl(fd, VGPU_SEL_GET_VERSION, &vv) == 0 && vv.page_size) ? vv.page_size : 16384;
+            uintptr_t va = (uintptr_t)base & ~(pg - 1);
+            size_t in_page = (uintptr_t)base - va;
+            uintptr_t root_base = (uintptr_t)IOSurfaceGetBaseAddress(s);
+            size_t plane_off = (uintptr_t)base - root_base;
+            size_t span = (total > plane_off) ? (total - plane_off) : 0;
+            size_t sz = (span + in_page + pg - 1) & ~(pg - 1);
+            if (va && sz) {
+                struct vgpu_import_userptr up = { .addr = (uint64_t)va, .size = (uint64_t)sz };
+                r = vgpu_ioctl(fd, VGPU_SEL_IMPORT_USERPTR, &up);
+                if (!r) {
+                    im.handle = up.handle;
+                    im.offset = up.offset + in_page;
+                    im.size = span;
+                    im.bytes_per_row = (uint32_t)(IOSurfaceGetPlaneCount(s)
+                        ? IOSurfaceGetBytesPerRowOfPlane(s, sf.plane) : IOSurfaceGetBytesPerRow(s));
+                    im.pixel_format = IOSurfaceGetPixelFormat(s);
+                    im.width = (uint32_t)(IOSurfaceGetPlaneCount(s)
+                        ? IOSurfaceGetWidthOfPlane(s, sf.plane) : IOSurfaceGetWidth(s));
+                    im.height = (uint32_t)(IOSurfaceGetPlaneCount(s)
+                        ? IOSurfaceGetHeightOfPlane(s, sf.plane) : IOSurfaceGetHeight(s));
+                    held_surf = s;
+                    s = NULL;
+                }
+            }
+            if (s) CFRelease(s);
+        }
+    }
     if (r) { errno = -r; return r; }
     bo_flags_set(fd, im.handle, BO_SHARED, true);   // other processes' jobs on the surface: WAIT_BO asks the kernel
     struct vgpu_version v = {0};
     uint32_t pg = vgpu_ioctl(fd, VGPU_SEL_GET_VERSION, &v) == 0 && v.page_size ? v.page_size : 16384;
     pthread_mutex_lock(&g_bo_lock);
     BOInfo *b = bo_info(fd, im.handle, true);
-    if (b) { b->in_page = (uint32_t)(im.offset & (pg - 1)); b->surface = sf.surface; b->plane = sf.plane; }
+    if (b) { b->in_page = (uint32_t)(im.offset & (pg - 1)); b->surface = sf.surface; b->plane = sf.plane; b->surf = held_surf; held_surf = NULL; }
+    if (held_surf) CFRelease(held_surf);
     pthread_mutex_unlock(&g_bo_lock);
     static int trace_bo = -1;
     if (trace_bo < 0) trace_bo = getenv("VGPU_TRACE_BO") != NULL;
